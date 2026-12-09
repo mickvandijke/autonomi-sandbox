@@ -1,0 +1,10 @@
+{
+  "name": "autonomi-sandbox",
+  "compatibility_date": "2026-12-01",
+  // Only the two static files: every page a browser asks for is index.html, and /sw.js is the worker.
+  "assets": { "directory": "./public", "not_found_handling": "single-page-application" },
+  // Every subdomain is one website. The bare domain is not served.
+  "routes": [{ "pattern": "*.autonomi-sandbox.com/*", "zone_name": "autonomi-sandbox.com" }],
+  "workers_dev": false,
+  "preview_urls": false
+}
