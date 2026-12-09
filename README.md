@@ -24,6 +24,19 @@ Both files are built by the extension. After `npm run build` there, copy
 `dist-site-domain/index.html` and `dist-site-domain/sw.js` into `public/`,
 without the worker's last `//# sourceMappingURL=` line, and commit.
 
+## Testing on this machine
+
+`serve.mjs` serves the same sandbox on every subdomain of localhost:
+
+```bash
+node serve.mjs                                          # public/, on localhost:8791 (PORT to change)
+node serve.mjs ../ant-browser-extension/dist-site-domain   # a worker built in the extension's folder
+```
+
+Set the extension's site domain to `localhost:8791` (Website scripts in its
+settings) and use a site's **Open in sandbox** link. The script lists each
+request it gets, which is everything the domain learns.
+
 ## Deploying
 
 Connect this repository to Cloudflare (Workers & Pages, import a repository);
