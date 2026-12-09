@@ -54,7 +54,7 @@
   var PORT_WAIT_MS = 2e3;
   var ATTEMPTS = 3;
   var PAGE_CHECK_MS = 500;
-  var SITE_POLICY = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; frame-src 'self' blob: data:; form-action 'self'; base-uri 'self'";
+  var SITE_POLICY = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:; frame-src 'self' blob: data:; form-action 'self'; base-uri 'self'; frame-ancestors 'self'";
   var SITE_REFERRER_POLICY = "same-origin";
   var ports = /* @__PURE__ */ new Map();
   var pending = /* @__PURE__ */ new Map();
