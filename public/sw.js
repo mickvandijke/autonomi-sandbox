@@ -8,8 +8,8 @@
   var MAX_READ_BYTES = 4 * MEBIBYTE;
   var STREAM_BLOCK_BYTES = MEBIBYTE;
   var SNIFF_BYTES = 4 * KIBIBYTE;
-  var MEDIA_PRIME_TAIL_BYTES = 64 * KIBIBYTE;
-  var BLOCK_TIMEOUT_MS = 12e4;
+  var BLOCK_TIMEOUT_MS = 24e4;
+  var SITE_QUESTION_TIMEOUT_MS = BLOCK_TIMEOUT_MS + 5e3;
   var CLIENT_IDLE_MS = 10 * 6e4;
   var MAX_SITE_MANIFEST_BYTES = 16 * MEBIBYTE;
   var MAX_REWRITTEN_PAGE_BYTES = 4 * MEBIBYTE;
@@ -58,7 +58,7 @@
   var SITE_REFERRER_POLICY = "same-origin";
   var ports = /* @__PURE__ */ new Map();
   var pending = /* @__PURE__ */ new Map();
-  var portWaiters = [];
+  var waiting;
   var nextId = 0;
   var NotConnected = class extends Error {
   };
@@ -78,7 +78,7 @@
         done(message.data);
       }
     };
-    for (const resolve of portWaiters.splice(0)) resolve(port);
+    waiting?.handOver({ page: page.id, port });
     page.postMessage({ type: SITE_PORT_READY_MESSAGE });
   });
   self.addEventListener("fetch", (event) => {
@@ -98,7 +98,12 @@ ${error instanceof Error ? error.message : String(error)}`);
     if (request.method !== "GET" && request.method !== "HEAD") return text(405, "Method not allowed");
     const path = decodePath(new URL(request.url).pathname);
     if (path === void 0) return text(400, "Not a path of this site");
-    const opened = await ask({ type: "open", version: SITE_RELAY_VERSION, path });
+    const opened = await ask({
+      type: "open",
+      version: SITE_RELAY_VERSION,
+      path,
+      playback: request.method !== "HEAD"
+    }, request.mode !== "navigate");
     switch (opened.kind) {
       case "missing":
         return text(404, "This site has no such page");
@@ -128,16 +133,23 @@ ${error instanceof Error ? error.message : String(error)}`);
     if (range.partial) headers.set("Content-Range", `bytes ${range.start}-${range.end}/${file.size}`);
     const status = range.partial ? 206 : 200;
     if (request.method === "HEAD" || length === 0) return new Response(null, { status, headers });
-    const first = await readBlock(file.entry, range.start, range.end);
-    return new Response(rangeStream(file.entry, first, range.start + first.byteLength, range.end), { status, headers });
+    const first = await readBlock(file, range.start, range.end);
+    return new Response(rangeStream(file, first, range.start + first.byteLength, range.end), { status, headers });
   }
-  async function readBlock(entry, offset, end) {
+  async function readBlock(file, offset, end) {
     const length = Math.min(SITE_READ_BYTES, end - offset + 1);
-    const bytes = await ask({ type: "read", entry, start: offset, length });
+    const bytes = await ask({
+      type: "read",
+      entry: file.entry,
+      start: offset,
+      length,
+      timeoutMs: SITE_QUESTION_TIMEOUT_MS,
+      ...file.siteNetwork !== void 0 ? { siteNetwork: file.siteNetwork } : {}
+    });
     if (bytes.byteLength !== length) throw new Error(`Read ${bytes.byteLength} bytes at ${offset}, expected ${length}`);
     return bytes;
   }
-  function rangeStream(entry, first, next, end) {
+  function rangeStream(file, first, next, end) {
     let offset = next;
     let cancelled = false;
     return new ReadableStream(
@@ -147,7 +159,7 @@ ${error instanceof Error ? error.message : String(error)}`);
           if (offset > end) controller.close();
         },
         async pull(controller) {
-          const bytes = await readBlock(entry, offset, end);
+          const bytes = await readBlock(file, offset, end);
           if (cancelled) return;
           controller.enqueue(bytes);
           offset += bytes.byteLength;
@@ -161,16 +173,16 @@ ${error instanceof Error ? error.message : String(error)}`);
       { highWaterMark: 1 }
     );
   }
-  async function ask(question, attempts = ATTEMPTS) {
-    const found = await getPort();
+  async function ask(question, waitForPage = true, attempts = ATTEMPTS) {
+    const found = await getPort(waitForPage);
     if (!found) throw new NotConnected();
     try {
       return await send(found.page, found.port, question);
     } catch (error) {
       if (!(error instanceof Disconnected)) throw error;
-      ports.delete(found.page);
+      if (ports.get(found.page) === found.port) ports.delete(found.page);
       if (attempts <= 1) throw new NotConnected();
-      return ask(question, attempts - 1);
+      return ask(question, waitForPage, attempts - 1);
     }
   }
   function send(page, port, question) {
@@ -178,7 +190,7 @@ ${error instanceof Error ? error.message : String(error)}`);
       const id = ++nextId;
       const timer = setTimeout(() => {
         if (pending.delete(id)) fail(new Error("The Autonomi extension did not answer"));
-      }, BLOCK_TIMEOUT_MS);
+      }, SITE_QUESTION_TIMEOUT_MS);
       const pageCheck = setInterval(() => {
         void self.clients.get(page).then((open) => {
           if (!open && pending.delete(id)) fail(new Disconnected("The page carrying the request closed"));
@@ -197,24 +209,43 @@ ${error instanceof Error ? error.message : String(error)}`);
         if (answer.ok) resolve(answer.value);
         else reject(answer.disconnected ? new Disconnected(answer.message) : new Error(answer.message));
       });
-      port.postMessage({ ...question, id });
+      try {
+        port.postMessage({ ...question, id });
+      } catch {
+        pending.delete(id);
+        fail(new Disconnected("The page carrying the request disconnected"));
+      }
     });
   }
-  async function getPort() {
+  async function getPort(waitForPage) {
+    const previous = new Map(ports);
     const pages = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const open = new Set(pages.map((page) => page.id));
-    for (const page of ports.keys()) if (!open.has(page)) ports.delete(page);
-    for (const [page, port2] of ports) return { page, port: port2 };
-    if (pages.length === 0) return void 0;
-    const asked = new Promise((resolve) => {
-      portWaiters.push(resolve);
-      setTimeout(() => resolve(void 0), PORT_WAIT_MS);
+    for (const [page, port] of previous) {
+      if (!open.has(page) && ports.get(page) === port) ports.delete(page);
+    }
+    for (const [page, port] of ports) return { page, port };
+    if (pages.length === 0 && !waitForPage) return void 0;
+    const request = waiting ??= waitForPort();
+    for (const page of pages) {
+      if (request.asked.has(page.id)) continue;
+      request.asked.add(page.id);
+      page.postMessage({ type: SITE_PORT_NEEDED_MESSAGE });
+    }
+    return request.result;
+  }
+  function waitForPort() {
+    let handOver;
+    const result = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(void 0), PORT_WAIT_MS);
+      handOver = (connection) => {
+        clearTimeout(timer);
+        resolve(connection);
+      };
+    }).finally(() => {
+      waiting = void 0;
     });
-    for (const page of pages) page.postMessage({ type: SITE_PORT_NEEDED_MESSAGE });
-    const port = await asked;
-    if (!port) return void 0;
-    for (const [page, known] of ports) if (known === port) return { page, port };
-    return void 0;
+    return { result, handOver, asked: /* @__PURE__ */ new Set() };
   }
   function decodePath(pathname) {
     try {
